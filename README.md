@@ -66,6 +66,27 @@ The following legacy builder keys are part of the built-in base configuration an
 
 Set a value to `None` to disable the default scale for a builder.
 
+When no builder-specific entry matches, `autoimage_scales["*"]` is used as a generic fallback if it is configured. Using this fallback emits one warning per builder/format pair by default, because it usually means that a builder has not been configured explicitly.
+
+Disable the warning when the fallback is intentional:
+
+```python
+autoimage_warn_on_scale_fallback = False
+```
+
+Alternatively, add an explicit entry for the builder or builder format:
+
+```python
+autoimage_scales = {
+    "html": 100,
+    "latex": 70,
+    "my-custom-builder": 85,
+    "*": 100,
+}
+```
+
+The fallback warning is emitted as a Sphinx warning of type `autoimage.scale-fallback`.
+
 ### Configure default alignment
 
 By default, `autoimage` and `autofigure` center images when no explicit `:align:` option is provided.
@@ -128,7 +149,7 @@ For each image node created by `autoimage` or `autofigure`, the selected scale i
 4. standard directive option `:scale:`
 5. `autoimage_scales[builder.name]`
 6. `autoimage_scales[builder.format]`
-7. `autoimage_scales["*"]`
+7. `autoimage_scales["*"]` generic fallback, with a warning unless `autoimage_warn_on_scale_fallback = False`
 
 Builder-specific scaling is applied during Sphinx's `doctree-resolved` event. This keeps the cached Sphinx environment builder-neutral and avoids requiring `sphinx-build -E` just because a different builder is used.
 

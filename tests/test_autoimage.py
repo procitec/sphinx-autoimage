@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+from importlib.metadata import version as package_version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,9 +11,11 @@ from docutils import nodes
 from sphinx_autoimage.main import (
     AUTOIMAGE_NODE_FLAG,
     AUTOIMAGE_SCALE_FOR,
+    PACKAGE_NAME,
     AutoimageConfigError,
     find_image,
     get_config_autoimage_scales,
+    get_extension_version,
     parse_scale_for,
     resolve_autoimages,
 )
@@ -34,10 +38,14 @@ def make_app(
     builder_name: str,
     builder_format: str | None = None,
     autoimage_scales: dict[str, int | str | None] | None = None,
+    autoimage_warn_on_scale_fallback: bool = True,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         builder=SimpleNamespace(name=builder_name, format=builder_format),
-        config=SimpleNamespace(autoimage_scales=autoimage_scales or {}),
+        config=SimpleNamespace(
+            autoimage_scales=autoimage_scales or {},
+            autoimage_warn_on_scale_fallback=autoimage_warn_on_scale_fallback,
+        ),
     )
 
 
@@ -45,6 +53,10 @@ def make_doctree(image: nodes.image) -> nodes.document:
     doctree = nodes.document("", "")
     doctree += image
     return doctree
+
+
+def test_extension_version_comes_from_package_metadata() -> None:
+    assert get_extension_version() == package_version(PACKAGE_NAME)
 
 
 def test_parse_scale_for_accepts_percent_pairs() -> None:
@@ -84,6 +96,60 @@ def test_resolve_autoimages_uses_builder_format_fallback() -> None:
     resolve_autoimages(app, make_doctree(image), "index")
 
     assert image["scale"] == 90
+
+
+def test_resolve_autoimages_warns_when_generic_scale_fallback_is_used(caplog: pytest.LogCaptureFixture) -> None:
+    image = nodes.image(uri="diagram.png")
+    image[AUTOIMAGE_NODE_FLAG] = True
+    image[AUTOIMAGE_SCALE_FOR] = {}
+
+    app = make_app(
+        builder_name="custom",
+        builder_format="custom-format",
+        autoimage_scales={"*": 50},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="sphinx_autoimage.main"):
+        resolve_autoimages(app, make_doctree(image), "index")
+
+    assert image["scale"] == 50
+    assert "using autoimage_scales['*'] fallback" in caplog.text
+    assert "builder 'custom'" in caplog.text
+
+
+def test_resolve_autoimages_can_disable_generic_scale_fallback_warning(caplog: pytest.LogCaptureFixture) -> None:
+    image = nodes.image(uri="diagram.png")
+    image[AUTOIMAGE_NODE_FLAG] = True
+    image[AUTOIMAGE_SCALE_FOR] = {}
+
+    app = make_app(
+        builder_name="custom",
+        autoimage_scales={"*": 50},
+        autoimage_warn_on_scale_fallback=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="sphinx_autoimage.main"):
+        resolve_autoimages(app, make_doctree(image), "index")
+
+    assert image["scale"] == 50
+    assert "using autoimage_scales['*'] fallback" not in caplog.text
+
+
+def test_resolve_autoimages_emits_generic_scale_fallback_warning_once(caplog: pytest.LogCaptureFixture) -> None:
+    first_image = nodes.image(uri="first.png")
+    first_image[AUTOIMAGE_NODE_FLAG] = True
+    first_image[AUTOIMAGE_SCALE_FOR] = {}
+    second_image = nodes.image(uri="second.png")
+    second_image[AUTOIMAGE_NODE_FLAG] = True
+    second_image[AUTOIMAGE_SCALE_FOR] = {}
+
+    app = make_app(builder_name="custom", autoimage_scales={"*": 50})
+
+    with caplog.at_level(logging.WARNING, logger="sphinx_autoimage.main"):
+        resolve_autoimages(app, make_doctree(first_image), "index")
+        resolve_autoimages(app, make_doctree(second_image), "chapter")
+
+    assert caplog.text.count("using autoimage_scales['*'] fallback") == 1
 
 
 def test_resolve_autoimages_keeps_plain_image_nodes_untouched() -> None:

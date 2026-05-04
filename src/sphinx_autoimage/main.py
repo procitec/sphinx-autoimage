@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -18,7 +20,22 @@ from sphinx.util import logging
 
 logger = logging.getLogger(__name__)
 
-EXTENSION_VERSION = "0.2.1"
+PACKAGE_NAME = "sphinx-autoimage"
+
+
+def get_extension_version() -> str:
+    """Return the installed package version from package metadata.
+
+    The version is maintained in ``pyproject.toml`` only. When the package is
+    installed, that value is exposed through Python package metadata and used
+    by Sphinx in ``setup()``. The fallback is only for direct source-tree usage
+    without an installed distribution.
+    """
+    try:
+        return package_version(PACKAGE_NAME)
+    except PackageNotFoundError:
+        return "0+unknown"
+
 
 # Builder names that were hard-coded by the legacy extension. They stay available
 # as deprecated directive options and as built-in keys in the configuration map.
@@ -37,6 +54,8 @@ LEGACY_SCALE_OPTIONS = tuple(f"scale-{builder}" for builder in BASE_BUILDER_SCAL
 AUTOIMAGE_NODE_FLAG = "autoimage"
 AUTOIMAGE_ORIGINAL_URI = "autoimage_original_uri"
 AUTOIMAGE_SCALE_FOR = "autoimage_scale_for"
+
+_FALLBACK_SCALE_WARNING_KEY = "_autoimage_warned_fallback_scale_builders"
 
 _REMOTE_SCHEMES = {"http", "https", "ftp", "mailto", "data"}
 _SCALE_FOR_SPLIT_RE = re.compile(r"\s*,\s*")
@@ -203,13 +222,6 @@ def find_image(filename: str, env: BuildEnvironment, docname: str | None = None)
     return filename
 
 
-def _first_defined(*values: int | None) -> int | None:
-    for value in values:
-        if value is not None:
-            return value
-    return None
-
-
 def _builder_format(app: Sphinx) -> str | None:
     value = getattr(app.builder, "format", None)
     return value if isinstance(value, str) and value else None
@@ -329,6 +341,66 @@ class Autofigure(Figure):
         return result
 
 
+def _select_scale(
+    *,
+    local_scales: Mapping[str, int],
+    explicit_scale: int | None,
+    configured_scales: Mapping[str, int | None],
+    builder_name: str,
+    builder_format: str | None,
+) -> tuple[int | None, bool]:
+    """Return the selected scale and whether the generic fallback was used."""
+    candidates: list[int | None] = [local_scales.get(builder_name)]
+
+    if builder_format:
+        candidates.append(local_scales.get(builder_format))
+
+    candidates.extend([explicit_scale, configured_scales.get(builder_name)])
+
+    if builder_format:
+        candidates.append(configured_scales.get(builder_format))
+
+    for candidate in candidates:
+        if candidate is not None:
+            return candidate, False
+
+    fallback_scale = configured_scales.get("*")
+    if fallback_scale is not None:
+        return fallback_scale, True
+
+    return None, False
+
+
+def _warn_scale_fallback_once(app: Sphinx, *, builder_name: str, builder_format: str | None, docname: str) -> None:
+    if not getattr(app.config, "autoimage_warn_on_scale_fallback", True):
+        return
+
+    warned_builders = getattr(app, _FALLBACK_SCALE_WARNING_KEY, None)
+    if warned_builders is None:
+        warned_builders = set()
+        setattr(app, _FALLBACK_SCALE_WARNING_KEY, warned_builders)
+
+    warning_key = (builder_name, builder_format)
+    if warning_key in warned_builders:
+        return
+
+    warned_builders.add(warning_key)
+
+    if builder_format:
+        builder_description = f"builder {builder_name!r} with format {builder_format!r}"
+    else:
+        builder_description = f"builder {builder_name!r}"
+
+    logger.warning(
+        "autoimage: using autoimage_scales['*'] fallback for %s while resolving %s; "
+        "add a specific autoimage_scales entry or set autoimage_warn_on_scale_fallback = False to disable this warning",
+        builder_description,
+        docname,
+        type="autoimage",
+        subtype="scale-fallback",
+    )
+
+
 def resolve_autoimages(app: Sphinx, doctree: nodes.document, docname: str) -> None:
     """Apply builder-specific values shortly before writing output.
 
@@ -346,18 +418,19 @@ def resolve_autoimages(app: Sphinx, doctree: nodes.document, docname: str) -> No
         if not isinstance(local_scales, Mapping):
             local_scales = {}
 
-        explicit_scale = image.get("scale")
-        selected_scale = _first_defined(
-            local_scales.get(builder_name),
-            local_scales.get(builder_format) if builder_format else None,
-            explicit_scale,
-            configured_scales.get(builder_name),
-            configured_scales.get(builder_format) if builder_format else None,
-            configured_scales.get("*"),
+        selected_scale, used_fallback = _select_scale(
+            local_scales=local_scales,
+            explicit_scale=image.get("scale"),
+            configured_scales=configured_scales,
+            builder_name=builder_name,
+            builder_format=builder_format,
         )
 
         if selected_scale is not None:
             image["scale"] = selected_scale
+
+        if used_fallback:
+            _warn_scale_fallback_once(app, builder_name=builder_name, builder_format=builder_format, docname=docname)
 
         # Keep the original URI available for later extension hooks, but do not
         # re-resolve the URI here: image collection/copying happens earlier in
@@ -372,11 +445,12 @@ def setup(app: Sphinx) -> dict[str, Any]:
     app.add_config_value("autoimage_sources", ".", "env", types=[str, list, tuple, Path])
     app.add_config_value("autoimage_scales", {}, "", types=[dict])
     app.add_config_value("autoimage_default_align", "center", "env", types=[str])
+    app.add_config_value("autoimage_warn_on_scale_fallback", True, "env", types=[bool])
 
     app.connect("doctree-resolved", resolve_autoimages)
 
     return {
-        "version": EXTENSION_VERSION,
+        "version": get_extension_version(),
         "parallel_read_safe": True,
         "parallel_write_safe": True,
     }
