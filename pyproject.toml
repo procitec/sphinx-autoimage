@@ -1,0 +1,56 @@
+[build-system]
+requires = ["uv_build>=0.10.0,<0.12.0"]
+build-backend = "uv_build"
+
+[project]
+name = "sphinx-autoimage"
+version = "0.2.1"
+description = "Sphinx directives for builder-aware image and figure scaling."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  { name = "PROCITEC GmbH" }
+]
+keywords = ["sphinx", "extension", "image", "figure", "documentation"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: Sphinx :: Extension",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Documentation",
+  "Topic :: Software Development :: Documentation"
+]
+dependencies = [
+  "Sphinx>=7.2"
+]
+
+[project.urls]
+Repository = "https://github.com/procitec/sphinx-autoimage"
+Documentation = "https://github.com/procitec/sphinx-autoimage"
+Issues = "https://github.com/procitec/sphinx-autoimage/issues"
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "pytest-xdist>=3",
+  "ruff>=0.8"
+]
+
+[tool.uv]
+package = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
