@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
+from base64 import b64decode
+from html.parser import HTMLParser
 from importlib.metadata import version as package_version
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from docutils import nodes
+from docutils.parsers.rst.directives.images import Image
 
 from sphinx_autoimage.main import (
     AUTOIMAGE_NODE_FLAG,
     AUTOIMAGE_SCALE_FOR,
     PACKAGE_NAME,
     AutoimageConfigError,
+    _add_auto_height,
     find_image,
     get_config_autoimage_scales,
     get_extension_version,
@@ -191,3 +197,173 @@ def test_find_image_resolves_configured_source_relative_to_document(tmp_path: Pa
     env.config.autoimage_sources = [image_dir]
 
     assert find_image("diagram.png", env) == "../images/diagram.png"
+
+
+@pytest.mark.parametrize(
+    ("style", "expected"),
+    [
+        ("width: 300px; height: 200px;", "width: 300px; height: 200px; height: auto;"),
+        ("min-height: auto", "min-height: auto; height: auto;"),
+        ("width: 300px; height: auto;", "width: 300px; height: auto;"),
+        ("HEIGHT : AUTO !important", "HEIGHT : AUTO !important"),
+    ],
+)
+def test_add_auto_height_preserves_attributes_and_existing_style(style: str, expected: str) -> None:
+    attributes = {"width": "300", "height": "200", "style": style}
+
+    _add_auto_height(attributes)
+
+    assert attributes == {"width": "300", "height": "200", "style": expected}
+
+
+class HTMLTags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tags: dict[str, list[dict[str, str | None]]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.setdefault(tag, []).append(dict(attrs))
+
+
+@pytest.mark.parametrize(
+    ("builder", "auto_height"),
+    [("html", True), ("html", False), ("singlehtml", True)],
+)
+def test_html_classes_and_auto_height(tmp_path: Path, builder: str, auto_height: bool) -> None:
+    srcdir = tmp_path / "source"
+    srcdir.mkdir()
+    conf = r"""from sphinx.writers.html5 import HTML5Translator
+
+extensions = ['sphinx_autoimage']
+
+class ProjectHTMLTranslator(HTML5Translator):
+    def starttag(self, node, tagname, suffix="\n", **attributes):
+        if tagname == "img":
+            attributes["data-project-translator"] = "active"
+        return super().starttag(node, tagname, suffix, **attributes)
+
+def setup(app):
+    for builder in ("html", "singlehtml"):
+        app.set_translator(builder, ProjectHTMLTranslator)
+"""
+    if not auto_height:
+        conf += "autoimage_auto_height = False\n"
+    (srcdir / "conf.py").write_text(conf, encoding="utf-8")
+    svg_path = srcdir / "diagram.svg"
+    svg_path.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"/>',
+        encoding="utf-8",
+    )
+    (srcdir / "diagram.png").write_bytes(
+        b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2cAAAAASUVORK5CYII=")
+    )
+    index = """Autoimage test
+==============
+
+.. autoimage:: diagram.png
+   :alt: Scaled image
+   :width: 200px
+   :height: 100px
+   :scale-for: html=50
+   :class: custom-image
+
+.. autofigure:: diagram.svg
+   :alt: Scaled figure image
+   :scale: 50
+   :class: custom-figure-image
+   :figclass: custom-figure
+   :target: https://example.com/
+
+   Figure caption.
+
+   .. image:: diagram.svg
+      :alt: Plain legend image
+      :height: 100px
+
+.. autoimage:: diagram.svg
+   :alt: Unscaled image with dimensions
+   :width: 200
+   :height: 100
+
+.. autoimage:: diagram.svg
+   :alt: Builder without matching scale
+   :scale-for: latex=50
+"""
+    if "loading" in Image.option_spec:
+        index += f"""
+.. autoimage:: {svg_path.as_uri()}
+   :alt: Embedded SVG
+   :loading: embed
+   :width: 200
+   :height: 100
+   :scale: 50
+"""
+    (srcdir / "index.rst").write_text(index, encoding="utf-8")
+
+    outdir = tmp_path / "output"
+    result = subprocess.run(
+        [sys.executable, "-m", "sphinx", "-b", builder, "-q", "-W", str(srcdir), str(outdir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    html = HTMLTags()
+    html.feed((outdir / "index.html").read_text(encoding="utf-8"))
+    images = {tag["alt"]: tag for tag in html.tags["img"]}
+    figure_classes = (html.tags["figure"][0]["class"] or "").split()
+    assert {"sphinx-autoimage", "custom-figure"} <= set(figure_classes)
+
+    for alt, custom_class in [("Scaled image", "custom-image"), ("Scaled figure image", "custom-figure-image")]:
+        image = images[alt]
+        classes = (image["class"] or "").split()
+        assert {"sphinx-autoimage", custom_class} <= set(classes)
+        assert image["data-project-translator"] == "active"
+        declarations = _inline_declarations(image)
+        if alt == "Scaled image":
+            assert "width" not in image
+            assert float(declarations["width"].removesuffix("px")) == 100
+        else:
+            assert image["width"] == "100"
+            assert image["height"] == "50"
+        if auto_height:
+            assert declarations["height"] == "auto"
+            if alt == "Scaled image":
+                assert "height: 50px;" in (image.get("style") or "") or "height: 50.0px;" in (image.get("style") or "")
+        else:
+            height = declarations.get("height", image.get("height") or "")
+            assert float(height.removesuffix("px")) == 50
+        assert "max-width" not in declarations
+
+    with_dimensions = images["Unscaled image with dimensions"]
+    assert with_dimensions["width"] == "200"
+    assert with_dimensions["height"] == "100"
+    without_scale = images["Builder without matching scale"]
+    assert "width" not in without_scale
+    assert "height" not in without_scale
+    for image in [with_dimensions, without_scale]:
+        assert "sphinx-autoimage" in (image["class"] or "").split()
+        assert _inline_declarations(image) == ({"height": "auto"} if auto_height else {})
+
+    plain = images["Plain legend image"]
+    assert "sphinx-autoimage" not in (plain.get("class") or "").split()
+    height = _inline_declarations(plain).get("height", plain.get("height") or "")
+    assert float(height.removesuffix("px")) == 100
+
+    if "loading" in Image.option_spec:
+        svg = next(tag for tag in html.tags["svg"] if "sphinx-autoimage" in (tag.get("class") or "").split())
+        assert svg["width"] == "100"
+        assert svg["height"] == "50"
+        assert _inline_declarations(svg) == ({"height": "auto"} if auto_height else {})
+
+    assert all("sphinx-autoimage.css" not in (tag.get("href") or "") for tag in html.tags["link"])
+
+
+def _inline_declarations(tag: dict[str, str | None]) -> dict[str, str]:
+    return {
+        key.strip(): value.strip()
+        for declaration in (tag.get("style") or "").split(";")
+        if declaration.strip()
+        for key, value in [declaration.split(":", 1)]
+    }
