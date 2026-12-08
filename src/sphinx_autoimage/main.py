@@ -54,6 +54,7 @@ LEGACY_SCALE_OPTIONS = tuple(f"scale-{builder}" for builder in BASE_BUILDER_SCAL
 AUTOIMAGE_NODE_FLAG = "autoimage"
 AUTOIMAGE_ORIGINAL_URI = "autoimage_original_uri"
 AUTOIMAGE_SCALE_FOR = "autoimage_scale_for"
+AUTOFIGURE_MARGIN = "autofigure_margin"
 
 AUTOIMAGE_CSS_CLASS = "sphinx-autoimage"
 
@@ -253,11 +254,13 @@ def _mark_autoimage_nodes(
     *,
     original_uri: str,
     scale_for: Mapping[str, int],
+    figure_margin: str | None = None,
 ) -> None:
     for node in result:
         # A figure's first child is its image, optionally wrapped in a link.
         if isinstance(node, nodes.figure):
             _add_css_class(node, AUTOIMAGE_CSS_CLASS)
+            node[AUTOFIGURE_MARGIN] = figure_margin
             node = node[0]
         if isinstance(node, nodes.reference):
             node = node[0]
@@ -309,11 +312,18 @@ class Autoimage(Image):
         return result
 
 
+def _parse_figure_margin(value: str) -> str:
+    value = directives.unchanged_required(value).strip()
+    if not value or any(token in value for token in (";", "{", "}", "/*", "*/")):
+        raise ValueError(f"expected a CSS margin value, got {value!r}")
+    return value
+
+
 class Autofigure(Figure):
     """Figure directive with config-driven builder-aware image scaling."""
 
     option_spec = Figure.option_spec.copy()
-    option_spec.update({"scale-for": parse_scale_for})
+    option_spec.update({"scale-for": parse_scale_for, "margin": _parse_figure_margin})
     option_spec.update({name: directives.percentage for name in LEGACY_SCALE_OPTIONS})
 
     def run(self) -> list[nodes.Node]:
@@ -325,6 +335,7 @@ class Autofigure(Figure):
 
         original_options = self.options
         options = dict(self.options)
+        margin = options.pop("margin", None)
         scale_for, options = _strip_autoimage_options(options)
         _apply_default_align(options, env)
 
@@ -335,7 +346,7 @@ class Autofigure(Figure):
             self.options = original_options
             self.arguments[0] = original_uri
 
-        _mark_autoimage_nodes(result, original_uri=original_uri, scale_for=scale_for)
+        _mark_autoimage_nodes(result, original_uri=original_uri, scale_for=scale_for, figure_margin=margin)
         return result
 
 
@@ -441,15 +452,29 @@ def _add_auto_height(attributes: dict[str, Any]) -> None:
     if re.search(r"(?:^|;)\s*height\s*:\s*auto\s*(?:!\s*important\s*)?(?:;|$)", style, re.IGNORECASE):
         return
 
+    _append_inline_style(attributes, "height: auto")
+
+
+def _append_inline_style(attributes: dict[str, Any], declaration: str) -> None:
+    style = attributes.get("style", "").rstrip()
     if style and not style.endswith(";"):
         style += ";"
-    attributes["style"] = f"{style} height: auto;".lstrip()
+    attributes["style"] = f"{style} {declaration};".lstrip()
 
 
-def _register_auto_height_translator(app: Sphinx) -> None:
-    if _builder_format(app) != "html" or not app.config.autoimage_auto_height:
+def _register_html_translator(app: Sphinx) -> None:
+    if _builder_format(app) != "html":
         return
 
+    configured_margin = app.config.autoimage_figure_margin
+    if isinstance(configured_margin, int) and configured_margin != 0:
+        configured_margin = f"{configured_margin}px"
+    try:
+        default_margin = _parse_figure_margin(str(configured_margin))
+    except ValueError as exc:
+        raise AutoimageConfigError(f"invalid autoimage_figure_margin: {exc}") from exc
+
+    auto_height = app.config.autoimage_auto_height
     translator_class = app.builder.get_translator_class()
 
     class AutoimageHTMLTranslator(translator_class):
@@ -457,16 +482,20 @@ def _register_auto_height_translator(app: Sphinx) -> None:
             self, node: nodes.Element, tagname: str, suffix: str = "\n", empty: bool = False, **attributes: Any
         ) -> str:
             if (
-                isinstance(node, nodes.image)
+                auto_height
+                and isinstance(node, nodes.image)
                 and tagname.lower() in {"img", "object", "video"}
                 and node.get(AUTOIMAGE_NODE_FLAG)
             ):
                 _add_auto_height(attributes)
+            if isinstance(node, nodes.figure) and tagname.lower() == "figure" and AUTOFIGURE_MARGIN in node:
+                margin = node[AUTOFIGURE_MARGIN] or default_margin
+                _append_inline_style(attributes, f"margin: {margin}")
             return super().starttag(node, tagname, suffix, empty=empty, **attributes)
 
         def prepare_svg(self, code: str, node: nodes.Element, attributes: dict[str, Any]) -> str:
             # Recent Docutils versions serialize embedded SVG separately.
-            if node.get(AUTOIMAGE_NODE_FLAG):
+            if auto_height and node.get(AUTOIMAGE_NODE_FLAG):
                 _add_auto_height(attributes)
             return super().prepare_svg(code, node, attributes)
 
@@ -482,8 +511,9 @@ def setup(app: Sphinx) -> dict[str, Any]:
     app.add_config_value("autoimage_default_align", "center", "env", types=[str])
     app.add_config_value("autoimage_warn_on_scale_fallback", True, "env", types=[bool])
     app.add_config_value("autoimage_auto_height", True, "html", types=[bool])
+    app.add_config_value("autoimage_figure_margin", 0, "html", types=[str, int])
 
-    app.connect("builder-inited", _register_auto_height_translator, priority=800)
+    app.connect("builder-inited", _register_html_translator, priority=800)
     app.connect("doctree-resolved", resolve_autoimages)
 
     return {

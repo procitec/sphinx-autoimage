@@ -168,6 +168,23 @@ Legacy syntax remains supported:
 
 `autofigure` supports the standard Sphinx figure options in addition to the `autoimage` scale options.
 
+For HTML output, `autoimage_figure_margin` sets the CSS margin of the image
+inside each `autofigure`. The default is `0`. Use a CSS margin value or an
+integer pixel value in `conf.py`:
+
+```python
+autoimage_figure_margin = "0.5rem auto"
+```
+
+Set `:margin:` to override the default for an individual figure:
+
+```rst
+.. autofigure:: diagrams/architecture.png
+   :margin: 1rem 0 0.5rem
+
+   Architecture overview
+```
+
 ### Scale precedence
 
 For each image node created by `autoimage` or `autofigure`, the selected scale is resolved in this order:

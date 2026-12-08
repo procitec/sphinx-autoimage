@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "sphinx-autoimage"
-version = "26.2.0"
+version = "26.2.1"
 description = "Sphinx directives for builder-aware image and figure scaling."
 readme = "README.md"
 requires-python = ">=3.10"

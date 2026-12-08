@@ -226,10 +226,16 @@ class HTMLTags(HTMLParser):
 
 
 @pytest.mark.parametrize(
-    ("builder", "auto_height"),
-    [("html", True), ("html", False), ("singlehtml", True)],
+    ("builder", "auto_height", "configured_margin", "expected_margin"),
+    [
+        ("html", True, None, "0"),
+        ("html", False, 8, "8px"),
+        ("singlehtml", True, "0 auto", "0 auto"),
+    ],
 )
-def test_html_classes_and_auto_height(tmp_path: Path, builder: str, auto_height: bool) -> None:
+def test_html_image_styles(
+    tmp_path: Path, builder: str, auto_height: bool, configured_margin: str | int | None, expected_margin: str
+) -> None:
     srcdir = tmp_path / "source"
     srcdir.mkdir()
     conf = r"""from sphinx.writers.html5 import HTML5Translator
@@ -248,6 +254,8 @@ def setup(app):
 """
     if not auto_height:
         conf += "autoimage_auto_height = False\n"
+    if configured_margin is not None:
+        conf += f"autoimage_figure_margin = {configured_margin!r}\n"
     (srcdir / "conf.py").write_text(conf, encoding="utf-8")
     svg_path = srcdir / "diagram.svg"
     svg_path.write_text(
@@ -280,6 +288,19 @@ def setup(app):
       :alt: Plain legend image
       :height: 100px
 
+.. autofigure:: diagram.svg
+   :alt: Figure with margin override
+   :margin: 1rem auto 0 -2px
+   :figwidth: 80%
+
+   Figure with an explicit margin.
+
+.. figure:: diagram.svg
+   :alt: Plain figure
+   :figclass: plain-figure
+
+   Plain figure.
+
 .. autoimage:: diagram.svg
    :alt: Unscaled image with dimensions
    :width: 200
@@ -291,12 +312,13 @@ def setup(app):
 """
     if "loading" in Image.option_spec:
         index += f"""
-.. autoimage:: {svg_path.as_uri()}
+.. autofigure:: {svg_path.as_uri()}
    :alt: Embedded SVG
    :loading: embed
    :width: 200
    :height: 100
    :scale: 50
+   :margin: 12px
 """
     (srcdir / "index.rst").write_text(index, encoding="utf-8")
 
@@ -312,8 +334,14 @@ def setup(app):
     html = HTMLTags()
     html.feed((outdir / "index.html").read_text(encoding="utf-8"))
     images = {tag["alt"]: tag for tag in html.tags["img"]}
-    figure_classes = (html.tags["figure"][0]["class"] or "").split()
+    default_figure, overridden_figure, plain_figure, *other_figures = html.tags["figure"]
+    figure_classes = (default_figure["class"] or "").split()
     assert {"sphinx-autoimage", "custom-figure"} <= set(figure_classes)
+    assert _inline_declarations(default_figure)["margin"] == expected_margin
+    assert _inline_declarations(overridden_figure) == {"width": "80%", "margin": "1rem auto 0 -2px"}
+    assert "plain-figure" in (plain_figure["class"] or "").split()
+    assert "margin" not in _inline_declarations(plain_figure)
+    assert all("margin" not in _inline_declarations(image) for image in images.values())
 
     for alt, custom_class in [("Scaled image", "custom-image"), ("Scaled figure image", "custom-figure-image")]:
         image = images[alt]
@@ -352,6 +380,8 @@ def setup(app):
     assert float(height.removesuffix("px")) == 100
 
     if "loading" in Image.option_spec:
+        (embedded_figure,) = other_figures
+        assert _inline_declarations(embedded_figure)["margin"] == "12px"
         svg = next(tag for tag in html.tags["svg"] if "sphinx-autoimage" in (tag.get("class") or "").split())
         assert svg["width"] == "100"
         assert svg["height"] == "50"
