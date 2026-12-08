@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -54,6 +54,8 @@ LEGACY_SCALE_OPTIONS = tuple(f"scale-{builder}" for builder in BASE_BUILDER_SCAL
 AUTOIMAGE_NODE_FLAG = "autoimage"
 AUTOIMAGE_ORIGINAL_URI = "autoimage_original_uri"
 AUTOIMAGE_SCALE_FOR = "autoimage_scale_for"
+
+AUTOIMAGE_CSS_CLASS = "sphinx-autoimage"
 
 _FALLBACK_SCALE_WARNING_KEY = "_autoimage_warned_fallback_scale_builders"
 
@@ -227,23 +229,6 @@ def _builder_format(app: Sphinx) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _image_nodes(result: Iterable[nodes.Node]) -> Iterable[nodes.image]:
-    seen: set[int] = set()
-
-    for node in result:
-        candidates: list[nodes.image] = []
-        if isinstance(node, nodes.image):
-            candidates.append(node)
-        if isinstance(node, nodes.Element):
-            candidates.extend(node.findall(nodes.image))
-
-        for image in candidates:
-            identity = id(image)
-            if identity not in seen:
-                seen.add(identity)
-                yield image
-
-
 def _strip_autoimage_options(options: dict[str, Any]) -> tuple[dict[str, int], dict[str, Any]]:
     """Remove autoimage-only options before delegating to docutils/Sphinx.
 
@@ -269,10 +254,23 @@ def _mark_autoimage_nodes(
     original_uri: str,
     scale_for: Mapping[str, int],
 ) -> None:
-    for image in _image_nodes(result):
-        image[AUTOIMAGE_NODE_FLAG] = True
-        image[AUTOIMAGE_ORIGINAL_URI] = original_uri
-        image[AUTOIMAGE_SCALE_FOR] = dict(scale_for)
+    for node in result:
+        # A figure's first child is its image, optionally wrapped in a link.
+        if isinstance(node, nodes.figure):
+            _add_css_class(node, AUTOIMAGE_CSS_CLASS)
+            node = node[0]
+        if isinstance(node, nodes.reference):
+            node = node[0]
+        if isinstance(node, nodes.image):
+            _add_css_class(node, AUTOIMAGE_CSS_CLASS)
+            node[AUTOIMAGE_NODE_FLAG] = True
+            node[AUTOIMAGE_ORIGINAL_URI] = original_uri
+            node[AUTOIMAGE_SCALE_FOR] = dict(scale_for)
+
+
+def _add_css_class(node: nodes.Element, css_class: str) -> None:
+    if css_class not in node["classes"]:
+        node["classes"].append(css_class)
 
 
 def _apply_default_align(options: dict[str, Any], env: BuildEnvironment) -> None:
@@ -438,6 +436,43 @@ def resolve_autoimages(app: Sphinx, doctree: nodes.document, docname: str) -> No
         image[AUTOIMAGE_ORIGINAL_URI] = image.get(AUTOIMAGE_ORIGINAL_URI, image.get("uri"))
 
 
+def _add_auto_height(attributes: dict[str, Any]) -> None:
+    style = attributes.get("style", "").rstrip()
+    if re.search(r"(?:^|;)\s*height\s*:\s*auto\s*(?:!\s*important\s*)?(?:;|$)", style, re.IGNORECASE):
+        return
+
+    if style and not style.endswith(";"):
+        style += ";"
+    attributes["style"] = f"{style} height: auto;".lstrip()
+
+
+def _register_auto_height_translator(app: Sphinx) -> None:
+    if _builder_format(app) != "html" or not app.config.autoimage_auto_height:
+        return
+
+    translator_class = app.builder.get_translator_class()
+
+    class AutoimageHTMLTranslator(translator_class):
+        def starttag(
+            self, node: nodes.Element, tagname: str, suffix: str = "\n", empty: bool = False, **attributes: Any
+        ) -> str:
+            if (
+                isinstance(node, nodes.image)
+                and tagname.lower() in {"img", "object", "video"}
+                and node.get(AUTOIMAGE_NODE_FLAG)
+            ):
+                _add_auto_height(attributes)
+            return super().starttag(node, tagname, suffix, empty=empty, **attributes)
+
+        def prepare_svg(self, code: str, node: nodes.Element, attributes: dict[str, Any]) -> str:
+            # Recent Docutils versions serialize embedded SVG separately.
+            if node.get(AUTOIMAGE_NODE_FLAG):
+                _add_auto_height(attributes)
+            return super().prepare_svg(code, node, attributes)
+
+    app.set_translator(app.builder.name, AutoimageHTMLTranslator, override=True)
+
+
 def setup(app: Sphinx) -> dict[str, Any]:
     app.add_directive("autoimage", Autoimage)
     app.add_directive("autofigure", Autofigure)
@@ -446,11 +481,14 @@ def setup(app: Sphinx) -> dict[str, Any]:
     app.add_config_value("autoimage_scales", {}, "", types=[dict])
     app.add_config_value("autoimage_default_align", "center", "env", types=[str])
     app.add_config_value("autoimage_warn_on_scale_fallback", True, "env", types=[bool])
+    app.add_config_value("autoimage_auto_height", True, "html", types=[bool])
 
+    app.connect("builder-inited", _register_auto_height_translator, priority=800)
     app.connect("doctree-resolved", resolve_autoimages)
 
     return {
         "version": get_extension_version(),
+        "env_version": 3,
         "parallel_read_safe": True,
         "parallel_write_safe": True,
     }
